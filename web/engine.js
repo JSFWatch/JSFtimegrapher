@@ -10,26 +10,37 @@
 export const STANDARD_BPH = [14400, 18000, 19800, 21600, 25200, 28800, 36000, 43200];
 export const SECONDS_PER_DAY = 86400;
 export const STABILITY_LIMIT_PPM = 0.5;
-export const MIN_CAL_SECONDS = { quartz: 600, pps: 60, clock: 1800 };
+export const MIN_CAL_SECONDS = { quartz: 120, pps: 60, clock: 1800 };
 export const CAL_MAX_AGE_DAYS = 30;
 
 // A calibration run is judged on its most recent stretch of audio only, so slow
 // drift earlier in the run (a bench warming up, room temperature) can't hold it
-// back forever. The steadiness limit starts strict and relaxes once the run is
-// long, and the run gives up at a hard time limit instead of going on for days.
-// Even the relaxed limits are under 0.3 s/d, far tighter than any regulation target.
-export const CAL_WINDOW_FACTOR = 2;                                // judge the last 2x the minimum
-export const MAX_CAL_SECONDS = { quartz: 1800, pps: 300, clock: 5400 };
-const CAL_LIMITS_PPM = { quartz: [0.5, 2], pps: [0.5, 2], clock: [1.5, 3] }; // [strict, relaxed]
+// back forever. It finishes as soon as the correction is pinned down well enough
+// (never before the minimum), the limit relaxes if the run goes long, and it gives
+// up at a hard time limit instead of going on for days. 1 ppm is 0.086 s/d.
+//   window:    how much of the most recent audio is judged
+//   relaxFrom: when the limit starts to relax toward `relaxed`
+//   strict / relaxed: limits in ppm; the correction must be known to half of it
+export const CAL_PLAN = {
+  quartz: { window: 1200, relaxFrom: 600, max: 1800, strict: 1, relaxed: 2 },   // about 3 to 5 min on a good pickup
+  pps:    { window: 120,  relaxFrom: 120, max: 300,  strict: 0.5, relaxed: 2 },
+  clock:  { window: 3600, relaxFrom: 3600, max: 5400, strict: 1.5, relaxed: 3 },
+};
+export const MAX_CAL_SECONDS = Object.fromEntries(Object.entries(CAL_PLAN).map(([k, v]) => [k, v.max]));
+const calScale = (method, needed) => needed / MIN_CAL_SECONDS[method];
+
+export function calWindowSeconds(method, needed = MIN_CAL_SECONDS[method]) {
+  return Math.max(needed, CAL_PLAN[method].window * calScale(method, needed));
+}
 
 export function maxCalSeconds(method, needed = MIN_CAL_SECONDS[method]) {
-  return needed * (MAX_CAL_SECONDS[method] / MIN_CAL_SECONDS[method]);
+  return CAL_PLAN[method].max * calScale(method, needed);
 }
 
 // Steadiness limit (ppm) for a run that has been going `elapsed` seconds.
 export function calLimitPpm(method, elapsed, needed = MIN_CAL_SECONDS[method]) {
-  const [strict, relaxed] = CAL_LIMITS_PPM[method];
-  const a = CAL_WINDOW_FACTOR * needed, max = maxCalSeconds(method, needed);
+  const { strict, relaxed, relaxFrom } = CAL_PLAN[method];
+  const a = relaxFrom * calScale(method, needed), max = maxCalSeconds(method, needed);
   if (!(elapsed > a)) return strict;
   return strict + (relaxed - strict) * Math.min(1, (elapsed - a) / (max - a));
 }
@@ -400,12 +411,25 @@ class RingWindow {
 // next reading agrees with it. Confirmed jumps start a new segment so the fit
 // can give each stretch of audio its own starting point.
 class JumpDetector {
-  constructor(thresholdS, parityStep) {
+  constructor(thresholdS, parityStep, opts = {}) {
     this.th = thresholdS;
+    this.base = thresholdS;
+    this.adaptive = !!opts.adaptive;
+    this.devs = [];         // recent |deviation| of accepted readings (adaptive mode)
+    this.jitter = 0;        // robust std of one reading's deviation, seconds
     this.ps = parityStep;   // 2 for watch beats (cancels beat error), 1 for pulses
     this.seg = 0;
     this.dropouts = 0;
     this.pending = null;
+  }
+  _learn(dev) {
+    if (!this.adaptive || dev === null) return;
+    this.devs.push(Math.abs(dev));
+    if (this.devs.length > 60) this.devs.shift();
+    if (this.devs.length >= 15) {
+      this.jitter = 1.4826 * median(this.devs);
+      this.th = Math.max(this.base, 6 * this.jitter);
+    }
   }
   period(list, nominal) {
     const vals = [];
@@ -444,7 +468,11 @@ class JumpDetector {
     if (n < (this.lastPer ? 2 : 6)) { list.push({ ...item, seg: this.seg }); this.pending = null; return; }
     const per = this.period(list, nominal);
     const dev = this.deviation(list, item.time, item.index, per);
-    if (dev === null || Math.abs(dev) <= this.th) {
+    // Learn the wobble from every reading (a median shrugs off the odd jump),
+    // and don't call anything a jump until it has been learned.
+    this._learn(dev);
+    const warming = this.adaptive && this.devs.length < 15;
+    if (dev === null || warming || Math.abs(dev) <= this.th) {
       if (this.pending) { list.push({ ...this.pending.item, seg: this.seg }); }
       this.pending = null;
       list.push({ ...item, seg: this.seg });
@@ -560,11 +588,15 @@ export class PulseTracker {
     this.sinceHop = 0;
     this.positions = []; // absolute sample positions (fractional)
     this.pulses = [];    // {time (s), index, seg}
-    this.jumps = new JumpDetector(0.001, 1);
+    // The jump threshold follows the measured tick wobble: a quartz watch heard
+    // through a pickup wobbles by a millisecond or more (the click comes from the
+    // gear train), while a GPS pulse is steady to microseconds.
+    this.jumps = new JumpDetector(0.001, 1, { adaptive: true });
     this.acceptedUntil = 0;
     this.level = 0;
   }
   get dropouts() { return this.jumps.dropouts; }
+  get jitterMs() { return this.jumps.jitter * 1000; }
   push(block) {
     this.ring.push(block);
     this.sinceHop += block.length;
@@ -582,13 +614,14 @@ export class PulseTracker {
     const s0 = this.ring.startSample();
     const env = envelope(highpass(x, sr, 1000), sr);
     const ref = percentile(env, 99.9);
+    const noise = percentile(env, 50);
     this.level = ref;
     const pk = localPeaks(env, 0.3 * ref, Math.floor(0.7 * sr));
     // Continue where the last pass stopped, keeping clear of the window edges.
     const fromS = this.acceptedUntil ? Math.max(this.acceptedUntil, s0 + 0.5 * sr) : s0 + sr;
     const toS = s0 + 2 * sr;
     for (const p of pk) {
-      const pos = s0 + parabolicPeak(env, p);
+      const pos = s0 + leadingEdge(env, p, noise, sr);
       if (pos < fromS || pos >= toS) continue;
       const last = this.positions[this.positions.length - 1];
       if (last !== undefined && pos - last < 0.7 * sr) continue;
@@ -607,6 +640,26 @@ export class PulseTracker {
   }
 }
 
+// Time a reference pulse by where it starts, not by its tallest point. A quartz
+// tick is a short burst with several sub-peaks whose heights change from tick to
+// tick, so the tallest one hops around by milliseconds; the start does not.
+// Walks back from the peak while the envelope stays above a threshold, allowing
+// short dips between sub-peaks, then interpolates the crossing.
+export function leadingEdge(env, p, noise, sr) {
+  const peak = env[p];
+  const thr = Math.min(0.5 * peak, Math.max(4 * noise, 0.1 * peak));
+  const lim = Math.max(1, p - Math.floor(0.03 * sr));
+  const gap = Math.floor(0.004 * sr);
+  let j = p;
+  for (let k = p; k >= lim; k--) {
+    if (env[k] > thr) j = k;
+    else if (j - k > gap) break;
+  }
+  if (j <= 0) return j;
+  const a = env[j - 1], b = env[j];
+  return b > a ? j - 1 + (thr - a) / (b - a) : j;
+}
+
 function toPulseItems(list, sr) {
   if (!list.length || typeof list[0] === "object") return list;
   // plain sample positions: one segment, index by rounding to whole seconds
@@ -614,13 +667,77 @@ function toPulseItems(list, sr) {
   return t.map((v) => ({ time: v, index: Math.round(v - t[0]), seg: 0 }));
 }
 
-function ppmFromItems(items, realPeriod) {
+// Fit pulses -> ppm, with its standard error worked out from the fit's own residuals.
+function fitPpm(items, realPeriod) {
   const f = segmentFit(items, false, 1);
-  return f ? (realPeriod / f.period - 1) * 1e6 : NaN;
+  if (!f) return null;
+  const first = new Map(), acc = new Map();
+  let ss = 0, kept = 0;
+  f.items.forEach((it, i) => {
+    if (!first.has(it.seg)) first.set(it.seg, it.index);
+    if (!f.keep[i]) return;
+    const n = it.index - first.get(it.seg);
+    const a = acc.get(it.seg) || [0, 0, 0];
+    a[0] += n; a[1] += n * n; a[2]++;
+    acc.set(it.seg, a);
+    ss += f.resid[i] ** 2; kept++;
+  });
+  let sxx = 0;
+  for (const [s1, s2, c] of acc.values()) sxx += s2 - (s1 * s1) / c;
+  const dof = kept - 1 - acc.size;
+  if (!(sxx > 0) || dof < 3) return null;
+  const sigma = Math.sqrt(ss / dof);
+  return {
+    ppm: (realPeriod / f.period - 1) * 1e6,
+    sePpm: (sigma / Math.sqrt(sxx) / f.period) * 1e6,
+    sigma, f,
+  };
+}
+
+// Audio dropouts hidden inside the tick wobble: with a quartz tick wobbling by a
+// millisecond or two, a 3 ms dropout can't be seen tick by tick, but it leaves a
+// lasting step in the residuals. Find such steps and start a new segment there.
+function splitSteps(items, realPeriod) {
+  const cur = items.map((it) => ({ ...it }));
+  let nextSeg = cur.reduce((m, it) => Math.max(m, it.seg), 0) + 1;
+  for (let round = 0; round < 6; round++) {
+    const fit = fitPpm(cur, realPeriod);
+    if (!fit) break;
+    const { f, sigma } = fit;
+    const bySeg = new Map();
+    f.items.forEach((it, i) => {
+      if (!f.keep[i]) return;
+      if (!bySeg.has(it.seg)) bySeg.set(it.seg, []);
+      bySeg.get(it.seg).push([it, f.resid[i]]);
+    });
+    let best = null;
+    for (const [seg, arr] of bySeg) {
+      // Compare the residuals just before and just after each point.
+      const m = arr.length;
+      if (m < 30) continue;
+      const cs = [0];
+      for (const [, r] of arr) cs.push(cs[cs.length - 1] + r);
+      for (let k = 15; k <= m - 15; k++) {
+        const w = Math.min(60, k, m - k);
+        const diff = (cs[k] - cs[k - w]) / w - (cs[k + w] - cs[k]) / w;
+        const t = Math.abs(diff) / (sigma * Math.sqrt(2 / w));
+        if (!best || t > best.t) best = { t, diff, seg, at: arr[k][0].time };
+      }
+    }
+    if (!best || best.t < 6 || Math.abs(best.diff) < 0.0005) break;
+    const ns = nextSeg++;
+    for (const it of cur) if (it.seg === best.seg && it.time >= best.at) it.seg = ns;
+  }
+  return cur;
 }
 
 // Evaluate a calibration run. pulses = PulseTracker.pulses (or plain sample positions).
 // opts.elapsed = how long the run has been going (s); defaults to the span of the pulses.
+//
+// Steady means: the correction is known to within half the current limit (from
+// the fit's own scatter, so a wobbly quartz tick just needs a longer run), and
+// the first and second halves of the judged stretch agree to within the limit
+// plus their own uncertainty (so real drift still holds the run back).
 export function evaluateCalibration(pulses, sr, method, referenceOffsetSd = 0, minDuration = null, opts = {}) {
   if (method === "pps") referenceOffsetSd = 0;
   const all = toPulseItems(pulses, sr);
@@ -628,12 +745,16 @@ export function evaluateCalibration(pulses, sr, method, referenceOffsetSd = 0, m
   const lastTime = all.length ? all[all.length - 1].time : 0;
   const elapsed = opts.elapsed ?? (all.length > 1 ? lastTime - all[0].time : 0);
   // Only the most recent stretch counts toward steadiness and the result.
-  const from = lastTime - CAL_WINDOW_FACTOR * needed;
+  const from = lastTime - calWindowSeconds(method, needed);
   let i0 = 0;
   while (i0 < all.length && all[i0].time < from) i0++;
-  const items = i0 ? all.slice(i0) : all;
   const realPeriod = 1 / (1 + referenceOffsetSd / SECONDS_PER_DAY);
-  const n = items.length;
+  const raw = i0 ? all.slice(i0) : all;
+  const n = raw.length;
+  const limitPpm = calLimitPpm(method, elapsed, needed);
+  const maxSeconds = maxCalSeconds(method, needed);
+  const timing = { elapsed, limitPpm, maxSeconds };
+  const items = n >= 10 ? splitSteps(raw, realPeriod) : raw;
   // Count only audio we actually have: sum of each segment's span.
   const spans = new Map();
   for (const it of items) {
@@ -642,31 +763,27 @@ export function evaluateCalibration(pulses, sr, method, referenceOffsetSd = 0, m
   }
   const duration = [...spans.values()].reduce((a, [x, y]) => a + (y - x), 0);
   const segments = spans.size;
-  const limitPpm = calLimitPpm(method, elapsed, needed);
-  const maxSeconds = maxCalSeconds(method, needed);
-  const timing = { elapsed, limitPpm, maxSeconds };
-  if (n < 10) {
-    return { method, ppm: NaN, sdEquivalent: NaN, pulses: n, duration, segments, spreadPpm: Infinity,
-             stable: false, valid: false, needed, chunkPpm: [], ...timing, timedOut: elapsed >= maxSeconds };
+  const whole = n >= 10 ? fitPpm(items, realPeriod) : null;
+  if (!whole) {
+    return { method, ppm: NaN, sdEquivalent: NaN, pulses: n, duration, segments, spreadPpm: Infinity, sePpm: Infinity,
+             jitterMs: NaN, stable: false, valid: false, needed, chunkPpm: [], ...timing, timedOut: elapsed >= maxSeconds };
   }
-  const ppm = ppmFromItems(items, realPeriod);
-  const chunkPpm = [];
+  const ppm = whole.ppm;
+  let A = null, B = null;
   if (n >= 40) {
-    const size = Math.ceil(n / 4);
-    for (let i = 0; i < n; i += size) {
-      const c = items.slice(i, i + size);
-      if (c.length >= 10) {
-        const v = ppmFromItems(c, realPeriod);
-        if (Number.isFinite(v)) chunkPpm.push(v);
-      }
-    }
+    const midT = items[Math.floor(n / 2)].time;
+    A = fitPpm(items.filter((it) => it.time < midT), realPeriod);
+    B = fitPpm(items.filter((it) => it.time >= midT), realPeriod);
   }
-  const spreadPpm = chunkPpm.length > 1 ? Math.max(...chunkPpm) - Math.min(...chunkPpm) : Infinity;
-  const stable = Number.isFinite(ppm) && spreadPpm <= limitPpm;
+  const chunkPpm = A && B ? [A.ppm, B.ppm] : [];
+  const spreadPpm = A && B ? Math.abs(A.ppm - B.ppm) : Infinity;
+  const seDiff = A && B ? Math.hypot(A.sePpm, B.sePpm) : Infinity;
+  const stable = Number.isFinite(ppm) && whole.sePpm <= limitPpm / 2 && spreadPpm <= limitPpm + 2 * seDiff;
   const valid = stable && duration >= needed;
   return {
     method, ppm, sdEquivalent: ppm * 1e-6 * SECONDS_PER_DAY, pulses: n, duration, segments,
-    spreadPpm, stable, valid, needed, chunkPpm, ...timing, timedOut: !valid && elapsed >= maxSeconds,
+    spreadPpm, sePpm: whole.sePpm, jitterMs: whole.sigma * 1000, stable, valid, needed, chunkPpm,
+    ...timing, timedOut: !valid && elapsed >= maxSeconds,
   };
 }
 
@@ -768,7 +885,7 @@ export function evaluateClockCalibration(tracker, minDuration = null) {
   const lastX = allPts.length ? allPts[allPts.length - 1].x : 0;
   const elapsed = allPts.length > 1 ? lastX - allPts[0].x : 0;
   // Only the most recent stretch counts, so an early clock correction can't stall the run.
-  const pts = allPts.filter((p) => p.x >= lastX - CAL_WINDOW_FACTOR * needed);
+  const pts = allPts.filter((p) => p.x >= lastX - calWindowSeconds("clock", needed));
   const limitPpm = calLimitPpm("clock", elapsed, needed);
   const maxSeconds = maxCalSeconds("clock", needed);
   const timing = { elapsed, limitPpm, maxSeconds };
@@ -925,6 +1042,14 @@ export class SynthSource {
         this.place(buf, at + dtDrop * sps, this.bursts[2], 0.9 * g);
         const be = p.beatErrorMs / 1000;
         this.tNext += tBeat + (this.k % 2 === 0 ? be : -be);
+      } else if (this.kind === "quartz" && p.tickJitterMs) {
+        // A real quartz tick through a pickup: the click comes from the gear train,
+        // so it lands a little early or late, and it has a second sub-peak whose
+        // height changes from tick to tick.
+        const j = this.gauss() * p.tickJitterMs / 1000 * sps;
+        this.place(buf, at + j, this.bursts[0], 0.5);
+        this.place(buf, at + j + (0.002 + 0.004 * this.rand()) * sps, this.bursts[0], 0.35 + 0.5 * this.rand());
+        this.tNext += 1 / (1 + (p.referenceOffsetSd || 0) / SECONDS_PER_DAY);
       } else {
         this.place(buf, at, this.bursts[0], 0.9);
         this.tNext += this.kind === "pps" ? 1 : 1 / (1 + (p.referenceOffsetSd || 0) / SECONDS_PER_DAY);

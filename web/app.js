@@ -346,7 +346,7 @@ function calibrationTimedOut(ev) {
   $("#btn-retry4").hidden = false;
   $("#cal-progress").style.width = "100%";
   const got = Number.isFinite(ev.ppm)
-    ? ` The last reading was ${fmtPpm(ev.ppm)}, wandering by ${ev.spreadPpm.toFixed(2)} ppm. If you trust it, you can enter it as a manual correction on the method step.`
+    ? ` The last reading was ${fmtPpm(ev.ppm)}${Number.isFinite(ev.sePpm) ? `, give or take ${ev.sePpm.toFixed(2)} ppm` : `, wandering by ${ev.spreadPpm.toFixed(2)} ppm`}. If you trust it, you can enter it as a manual correction on the method step.`
     : "";
   const why = ev.method === "clock"
     ? "The device clock kept being adjusted during the run, so it never held steady. Try again with the device plugged in and the screen on, or use a quartz watch or GPS instead."
@@ -421,8 +421,8 @@ function startCalibrationRun() {
     $("#cal-elapsed").textContent = elapsedText(total, needed, max);
     $("#cal-progress").style.width = `${Math.min(100, (ev.duration / needed) * 100)}%`;
     if (Number.isFinite(ev.ppm)) $("#cal-ppm").textContent = fmtPpm(ev.ppm);
-    $("#cal-spread").textContent = Number.isFinite(ev.spreadPpm)
-      ? `${ev.spreadPpm.toFixed(2)} ppm, needs ${ev.limitPpm.toFixed(2)} ${ev.stable ? "(steady)" : "(settling)"}`
+    $("#cal-spread").textContent = Number.isFinite(ev.sePpm)
+      ? `\u00b1${ev.sePpm.toFixed(2)} ppm, needs \u00b1${(ev.limitPpm / 2).toFixed(2)} ${ev.stable ? "(steady)" : "(settling)"}`
       : "measuring";
     if (ev.timedOut) { calibrationTimedOut(ev); return; }
     const lastPulse = tr.positions[tr.positions.length - 1];
@@ -430,7 +430,7 @@ function startCalibrationRun() {
     $("#cal-note").textContent = gap > 5
       ? "No reference pulse for over 5 seconds. Check the quartz watch on the mic or the GPS cable."
       : ev.duration >= needed && !ev.stable
-        ? `Long enough, waiting for the reading to hold within ${ev.limitPpm.toFixed(2)} ppm. Keep the bench still.`
+        ? `Long enough, waiting for the reading to firm up. Keep the bench still.`
         : tr.dropouts > Math.max(5, total / 15)
           ? "Audio is dropping out too often to calibrate reliably. Close other busy apps or tabs, or try another USB port, then cancel and start again."
         : tr.dropouts
@@ -448,7 +448,7 @@ function finishCalibration(ev) {
     `Without it, this input would misread every watch by ${signed(-ev.sdEquivalent, 2)} s/d. ` +
     (ev.method === "clock"
       ? `Measured against this device's network time over ${fmtClock(ev.duration)}, uncertainty about \u00b1${Math.max(ev.sePpm, 0.5).toFixed(1)} ppm. A quartz watch or GPS gives a tighter result.`
-      : `Measured from ${ev.pulses} ${ev.method === "pps" ? "GPS" : "quartz"} pulses over ${fmtClock(ev.duration)}, steady to ${ev.spreadPpm.toFixed(2)} ppm.`);
+      : `Measured from ${ev.pulses} ${ev.method === "pps" ? "GPS" : "quartz"} pulses over ${fmtClock(ev.duration)}, uncertainty \u00b1${ev.sePpm.toFixed(2)} ppm.`);
   keepAwake(false);
   gotoStep(5);
 }
@@ -458,7 +458,7 @@ $("#btn-save").addEventListener("click", () => {
   const cal = {
     method: ev.method, ppm: ev.ppm, created: new Date().toISOString(),
     label: state.dev.label, sr: state.dev.sr, referenceOffsetSd: wiz.refOffset || 0,
-    pulses: ev.pulses, spreadPpm: ev.spreadPpm,
+    pulses: ev.pulses, spreadPpm: ev.spreadPpm, sePpm: ev.sePpm,
   };
   store.save(calKey(state.dev), cal);
   state.wizardChannel = 0;

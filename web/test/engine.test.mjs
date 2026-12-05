@@ -58,7 +58,7 @@ test("uncalibrated card is wrong, quartz calibration fixes it", () => {
 });
 
 test("short quartz run is not valid", () => {
-  const ref = render(new E.SynthSource(SR, { kind: "quartz", clockPpm: 30 }), 120);
+  const ref = render(new E.SynthSource(SR, { kind: "quartz", clockPpm: 30 }), 80);
   const cal = E.calibrateSignal(ref, SR, "quartz");
   assert.equal(cal.valid, false);
 });
@@ -241,4 +241,65 @@ test("device clock calibration finishes after an early clock slew", () => {
   assert.ok(done, "should finish before the time limit");
   // Some of the slew can still be in the judged stretch: within 1 ppm (0.09 s/d) is fine here.
   near(done.ppm, -35 / (1 + 35e-6), 1, "ppm");
+});
+
+test("wobbly quartz tick: leading edge timing, no false dropouts", () => {
+  // 1.5 ms of tick wobble and a sub-peak that changes height: what a real
+  // quartz watch on a pickup sounds like. The old 1 ms jump rule saw dropouts
+  // everywhere and never settled.
+  const clockPpm = 37;
+  const src = new E.SynthSource(SR, { kind: "quartz", clockPpm, tickJitterMs: 1.5, noise: 0.01, seed: 11 });
+  const tr = new E.PulseTracker(SR);
+  for (let t = 0; t < 240; t++) tr.push(src.next(SR));
+  assert.ok(tr.dropouts <= 1, `false dropouts: ${tr.dropouts}`);
+  assert.ok(tr.jitterMs < 5, `measured wobble ${tr.jitterMs} ms`);
+  const ev = E.evaluateCalibration(tr.pulses, SR, "quartz", 0, 200);
+  assert.equal(ev.segments, 1);
+  // Four minutes of a wobbly tick only pins the correction to a couple of ppm,
+  // and the run knows it: the answer sits within 3 of its own standard errors.
+  near(ev.ppm, -clockPpm / (1 + clockPpm * 1e-6), 3 * ev.sePpm, "ppm after 4 minutes");
+  assert.equal(ev.stable, false, "too uncertain to call steady yet");
+});
+
+test("wobbly quartz tick settles within the time limit and is accurate", () => {
+  // Same thing with gaussian 1.5 ms timing noise on the pulses themselves.
+  function wobbly(seconds, cardPpm, seed, dropAt = []) {
+    let s = seed;
+    const g = () => { let u, v, r; do { u = (s = (s * 1103515245 + 12345) % 2147483648) / 1073741824 - 1;
+      v = (s = (s * 1103515245 + 12345) % 2147483648) / 1073741824 - 1; r = u * u + v * v; } while (r >= 1 || r === 0);
+      return u * Math.sqrt(-2 * Math.log(r) / r); };
+    const out = []; let shift = 0;
+    for (let k = 0; k < seconds; k++) {
+      if (dropAt.includes(k)) shift -= 0.0029; // a hidden 3 ms audio dropout
+      out.push({ time: k * (1 + cardPpm * 1e-6) + shift + g() * 0.0015, index: k, seg: 0 });
+    }
+    return out;
+  }
+  for (const [cardPpm, seed, drops] of [[37, 5, []], [-52, 6, []], [12, 7, [400, 900]]]) {
+    let done = null;
+    for (let sec = 600; sec <= E.maxCalSeconds("quartz") && !done; sec += 30) {
+      const ev = E.evaluateCalibration(wobbly(sec, cardPpm, seed, drops), SR, "quartz");
+      if (ev.valid) done = ev;
+    }
+    assert.ok(done, `card ${cardPpm} ppm should settle before the time limit`);
+    // within 1 ppm is under 0.09 s/d
+    near(done.ppm, -cardPpm / (1 + cardPpm * 1e-6), 1, `card ${cardPpm} ppm`);
+  }
+});
+
+test("a good quartz pickup calibrates in about 3 minutes", () => {
+  // 0.35 ms of tick wobble, what the bench pickup measured on a real quartz watch.
+  const src = new E.SynthSource(SR, { kind: "quartz", clockPpm: -4.6, tickJitterMs: 0.35, noise: 0.01, seed: 21 });
+  const tr = new E.PulseTracker(SR);
+  let done = null, t = 0;
+  for (; t < 400 && !done; t++) {
+    tr.push(src.next(SR));
+    if (t >= 100 && t % 10 === 0) {
+      const ev = E.evaluateCalibration(tr.pulses, SR, "quartz", 0, null, { elapsed: t });
+      if (ev.valid) done = ev;
+    }
+  }
+  assert.ok(done, "should finish within about 6 minutes");
+  assert.ok(t <= 300, `took ${t} s`);
+  near(done.ppm, 4.6 / (1 - 4.6e-6), 1, "ppm");
 });

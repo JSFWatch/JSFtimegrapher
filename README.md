@@ -23,7 +23,7 @@ A sound card's clock is rarely exact. Every 1 ppm of clock error adds 0.0864 s/d
 
 | Method | What you need | Run time |
 | --- | --- | --- |
-| Quartz watch | Any quartz watch on the pickup (enter its known s/d offset if you have it) | 10 min minimum, must hold within 0.5 ppm |
+| Quartz watch | Any quartz watch on the pickup (enter its known s/d offset if you have it) | 2 min minimum, finishes once the correction is known to 0.5 ppm (about 3 to 5 min on a good pickup) |
 | GPS 1 PPS | A GPS module's 1 PPS output into input channel 2 | About 60 s |
 | Device clock (web app) | Nothing. Uses the phone or computer's network-synced clock | 30 min minimum, screen on. Less certain than quartz or GPS |
 
@@ -34,7 +34,7 @@ Calibrations are stored per audio device and sample rate. Changing either forces
 ```bash
 pip install -e ".[dev]"
 
-# 1. Calibrate the sound card (record ~10 min of a quartz watch first)
+# 1. Calibrate the sound card (record a few minutes of a quartz watch first)
 otg calibrate quartz_recording.wav --device "USB Audio" --method quartz
 
 # 2. Measure a watch recorded on the same device
