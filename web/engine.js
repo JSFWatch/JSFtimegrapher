@@ -13,6 +13,27 @@ export const STABILITY_LIMIT_PPM = 0.5;
 export const MIN_CAL_SECONDS = { quartz: 600, pps: 60, clock: 1800 };
 export const CAL_MAX_AGE_DAYS = 30;
 
+// A calibration run is judged on its most recent stretch of audio only, so slow
+// drift earlier in the run (a bench warming up, room temperature) can't hold it
+// back forever. The steadiness limit starts strict and relaxes once the run is
+// long, and the run gives up at a hard time limit instead of going on for days.
+// Even the relaxed limits are under 0.3 s/d, far tighter than any regulation target.
+export const CAL_WINDOW_FACTOR = 2;                                // judge the last 2x the minimum
+export const MAX_CAL_SECONDS = { quartz: 1800, pps: 300, clock: 5400 };
+const CAL_LIMITS_PPM = { quartz: [0.5, 2], pps: [0.5, 2], clock: [1.5, 3] }; // [strict, relaxed]
+
+export function maxCalSeconds(method, needed = MIN_CAL_SECONDS[method]) {
+  return needed * (MAX_CAL_SECONDS[method] / MIN_CAL_SECONDS[method]);
+}
+
+// Steadiness limit (ppm) for a run that has been going `elapsed` seconds.
+export function calLimitPpm(method, elapsed, needed = MIN_CAL_SECONDS[method]) {
+  const [strict, relaxed] = CAL_LIMITS_PPM[method];
+  const a = CAL_WINDOW_FACTOR * needed, max = maxCalSeconds(method, needed);
+  if (!(elapsed > a)) return strict;
+  return strict + (relaxed - strict) * Math.min(1, (elapsed - a) / (max - a));
+}
+
 // ---------------------------------------------------------------- DSP basics
 
 function nextPow2(n) {
@@ -599,9 +620,18 @@ function ppmFromItems(items, realPeriod) {
 }
 
 // Evaluate a calibration run. pulses = PulseTracker.pulses (or plain sample positions).
-export function evaluateCalibration(pulses, sr, method, referenceOffsetSd = 0, minDuration = null) {
+// opts.elapsed = how long the run has been going (s); defaults to the span of the pulses.
+export function evaluateCalibration(pulses, sr, method, referenceOffsetSd = 0, minDuration = null, opts = {}) {
   if (method === "pps") referenceOffsetSd = 0;
-  const items = toPulseItems(pulses, sr);
+  const all = toPulseItems(pulses, sr);
+  const needed = minDuration ?? MIN_CAL_SECONDS[method];
+  const lastTime = all.length ? all[all.length - 1].time : 0;
+  const elapsed = opts.elapsed ?? (all.length > 1 ? lastTime - all[0].time : 0);
+  // Only the most recent stretch counts toward steadiness and the result.
+  const from = lastTime - CAL_WINDOW_FACTOR * needed;
+  let i0 = 0;
+  while (i0 < all.length && all[i0].time < from) i0++;
+  const items = i0 ? all.slice(i0) : all;
   const realPeriod = 1 / (1 + referenceOffsetSd / SECONDS_PER_DAY);
   const n = items.length;
   // Count only audio we actually have: sum of each segment's span.
@@ -612,10 +642,12 @@ export function evaluateCalibration(pulses, sr, method, referenceOffsetSd = 0, m
   }
   const duration = [...spans.values()].reduce((a, [x, y]) => a + (y - x), 0);
   const segments = spans.size;
-  const needed = minDuration ?? MIN_CAL_SECONDS[method];
+  const limitPpm = calLimitPpm(method, elapsed, needed);
+  const maxSeconds = maxCalSeconds(method, needed);
+  const timing = { elapsed, limitPpm, maxSeconds };
   if (n < 10) {
     return { method, ppm: NaN, sdEquivalent: NaN, pulses: n, duration, segments, spreadPpm: Infinity,
-             stable: false, valid: false, needed, chunkPpm: [] };
+             stable: false, valid: false, needed, chunkPpm: [], ...timing, timedOut: elapsed >= maxSeconds };
   }
   const ppm = ppmFromItems(items, realPeriod);
   const chunkPpm = [];
@@ -630,10 +662,11 @@ export function evaluateCalibration(pulses, sr, method, referenceOffsetSd = 0, m
     }
   }
   const spreadPpm = chunkPpm.length > 1 ? Math.max(...chunkPpm) - Math.min(...chunkPpm) : Infinity;
-  const stable = Number.isFinite(ppm) && spreadPpm <= STABILITY_LIMIT_PPM;
+  const stable = Number.isFinite(ppm) && spreadPpm <= limitPpm;
+  const valid = stable && duration >= needed;
   return {
     method, ppm, sdEquivalent: ppm * 1e-6 * SECONDS_PER_DAY, pulses: n, duration, segments,
-    spreadPpm, stable, valid: stable && duration >= needed, needed, chunkPpm,
+    spreadPpm, stable, valid, needed, chunkPpm, ...timing, timedOut: !valid && elapsed >= maxSeconds,
   };
 }
 
@@ -730,8 +763,15 @@ function clockFit(points) {
 }
 
 export function evaluateClockCalibration(tracker, minDuration = null) {
-  const pts = tracker.points();
+  const allPts = tracker.points();
   const needed = minDuration ?? MIN_CAL_SECONDS.clock;
+  const lastX = allPts.length ? allPts[allPts.length - 1].x : 0;
+  const elapsed = allPts.length > 1 ? lastX - allPts[0].x : 0;
+  // Only the most recent stretch counts, so an early clock correction can't stall the run.
+  const pts = allPts.filter((p) => p.x >= lastX - CAL_WINDOW_FACTOR * needed);
+  const limitPpm = calLimitPpm("clock", elapsed, needed);
+  const maxSeconds = maxCalSeconds("clock", needed);
+  const timing = { elapsed, limitPpm, maxSeconds };
   const spans = new Map();
   for (const p of pts) {
     const s = spans.get(p.seg);
@@ -740,7 +780,8 @@ export function evaluateClockCalibration(tracker, minDuration = null) {
   const duration = [...spans.values()].reduce((a, [x, y]) => a + (y - x), 0);
   const base = { method: "clock", pulses: pts.length, duration, segments: spans.size, needed };
   const all = pts.length >= 30 ? clockFit(pts) : null;
-  if (!all) return { ...base, ppm: NaN, sdEquivalent: NaN, spreadPpm: Infinity, sePpm: Infinity, stable: false, valid: false, chunkPpm: [] };
+  if (!all) return { ...base, ppm: NaN, sdEquivalent: NaN, spreadPpm: Infinity, sePpm: Infinity, stable: false, valid: false, chunkPpm: [],
+                     ...timing, timedOut: elapsed >= maxSeconds };
   // First half against second half: a clock being corrected mid-run shows up here.
   const half = Math.floor(pts.length / 2);
   const a = pts.length >= 120 ? clockFit(pts.slice(0, half)) : null;
@@ -748,10 +789,11 @@ export function evaluateClockCalibration(tracker, minDuration = null) {
   const chunkPpm = a && b ? [a.ppm, b.ppm] : [];
   const spreadPpm = chunkPpm.length === 2 ? Math.abs(a.ppm - b.ppm) : Infinity;
   // 0.5 ppm is 0.04 s/d, far below what matters when regulating a watch.
-  const stable = spreadPpm <= 1.5 && all.sePpm <= 0.5;
+  const stable = spreadPpm <= limitPpm && all.sePpm <= limitPpm / 3;
+  const valid = stable && duration >= needed;
   return {
     ...base, ppm: all.ppm, sdEquivalent: all.ppm * 1e-6 * SECONDS_PER_DAY, spreadPpm, sePpm: all.sePpm,
-    stable, valid: stable && duration >= needed, chunkPpm,
+    stable, valid, chunkPpm, ...timing, timedOut: !valid && elapsed >= maxSeconds,
   };
 }
 

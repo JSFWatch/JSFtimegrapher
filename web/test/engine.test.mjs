@@ -162,3 +162,83 @@ test("device clock calibration is not valid before 30 minutes", () => {
   const cal = E.evaluateClockCalibration(clockRun({ cardPpm: 20, seconds: 600 }));
   assert.equal(cal.valid, false);
 });
+
+// Quartz reference pulses as tracker items, with an extra slowly wandering error
+// (room temperature): extraPpm(k) for pulse k. Jitter is the tick timing noise.
+function quartzPulses(seconds, cardPpm, extraPpm, jitter = 40e-6, seed = 9) {
+  let s = seed;
+  const rnd = () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648 - 0.5);
+  const out = [];
+  let t = 0;
+  for (let k = 0; k < seconds; k++) {
+    t += 1 + (cardPpm + extraPpm(k)) * 1e-6;
+    out.push({ time: t + rnd() * 2 * jitter, index: k, seg: 0 });
+  }
+  return out;
+}
+
+test("a wandering reference no longer stalls calibration forever", () => {
+  // A warm-up drift of 1.5 ppm over the first 40 minutes: the old whole-run check
+  // never passed. Judged on the recent stretch, it finishes once the bench settles.
+  // Persistent drift plus a soft tick: the whole-run check only got worse with time.
+  const drift = (k) => 2 * k / 3600; // 2 ppm per hour, never stops
+  let done = null, at = 0;
+  for (let sec = 600; sec <= E.maxCalSeconds("quartz") && !done; sec += 30) {
+    const ev = E.evaluateCalibration(quartzPulses(sec, 40, drift, 250e-6), SR, "quartz");
+    if (ev.valid) { done = ev; at = sec; }
+  }
+  assert.ok(done, "should finish before the time limit");
+  // The result tracks the reference as it is now, not an average of the whole run.
+  const now = 40 + drift(at);
+  near(done.ppm, -now / (1 + now * 1e-6), 0.6, "ppm");
+});
+
+test("a noisy pickup settles under the relaxed limit", () => {
+  // Soft quartz tick, 400 us timing noise: too rough for 0.5 ppm in a 15 minute stretch.
+  let done = null;
+  for (let sec = 600; sec <= E.maxCalSeconds("quartz") && !done; sec += 30) {
+    const ev = E.evaluateCalibration(quartzPulses(sec, -25, () => 0, 400e-6), SR, "quartz");
+    if (ev.valid) done = ev;
+  }
+  assert.ok(done, "should finish before the time limit");
+  near(done.ppm, 25 / (1 - 25e-6), 0.5, "ppm");
+});
+
+test("an unusable reference stops at the time limit instead of running for days", () => {
+  // Wildly unstable: 10 ppm swings every few minutes.
+  const wild = (k) => 10 * Math.sin(k / 200);
+  const max = E.maxCalSeconds("quartz");
+  const early = E.evaluateCalibration(quartzPulses(max - 60, 0, wild), SR, "quartz");
+  assert.equal(early.valid, false);
+  assert.equal(early.timedOut, false);
+  const late = E.evaluateCalibration(quartzPulses(max + 5, 0, wild), SR, "quartz");
+  assert.equal(late.valid, false);
+  assert.equal(late.timedOut, true);
+});
+
+test("no pulses at all also times out", () => {
+  const ev = E.evaluateCalibration([], SR, "quartz", 0, null, { elapsed: E.maxCalSeconds("quartz") + 1 });
+  assert.equal(ev.timedOut, true);
+});
+
+test("device clock calibration finishes after an early clock slew", () => {
+  // The OS slews its clock by 4 ppm for the first 20 minutes (a network time fix).
+  let s = 5;
+  const rand = () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648);
+  const tr = new E.ClockTracker(SR);
+  const fps = SR * (1 + 35e-6);
+  let frame = 0, wall = 0, done = null, lastCheck = 0;
+  for (let t = 0; t < E.maxCalSeconds("clock") && !done; t += 2048 / fps) {
+    frame += 2048;
+    wall += (2048 / fps) * (1 + (t < 1200 ? 4e-6 : 0));
+    tr.add(frame, (wall + 0.003 + -Math.log(1 - rand()) * 0.006) * 1000);
+    if (t - lastCheck >= 60) {
+      lastCheck = t;
+      const ev = E.evaluateClockCalibration(tr);
+      if (ev.valid) done = ev;
+    }
+  }
+  assert.ok(done, "should finish before the time limit");
+  // Some of the slew can still be in the judged stretch: within 1 ppm (0.09 s/d) is fine here.
+  near(done.ppm, -35 / (1 + 35e-6), 1, "ppm");
+});
