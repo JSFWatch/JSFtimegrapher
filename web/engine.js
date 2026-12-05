@@ -11,18 +11,19 @@ export const STANDARD_BPH = [14400, 18000, 19800, 21600, 25200, 28800, 36000, 43
 export const SECONDS_PER_DAY = 86400;
 export const STABILITY_LIMIT_PPM = 0.5;
 export const MIN_CAL_SECONDS = { quartz: 120, pps: 60, clock: 1800 };
-export const CAL_MAX_AGE_DAYS = 30;
+export const CAL_MAX_AGE_DAYS = 90;
 
 // A calibration run is judged on its most recent stretch of audio only, so slow
 // drift earlier in the run (a bench warming up, room temperature) can't hold it
 // back forever. It finishes as soon as the correction is pinned down well enough
 // (never before the minimum), the limit relaxes if the run goes long, and it gives
-// up at a hard time limit instead of going on for days. 1 ppm is 0.086 s/d.
+// up at a hard time limit (5 minutes with a quartz watch or GPS) instead of going
+// on for days. 1 ppm is 0.086 s/d.
 //   window:    how much of the most recent audio is judged
 //   relaxFrom: when the limit starts to relax toward `relaxed`
 //   strict / relaxed: limits in ppm; the correction must be known to half of it
 export const CAL_PLAN = {
-  quartz: { window: 1200, relaxFrom: 600, max: 1800, strict: 1, relaxed: 2 },   // about 3 to 5 min on a good pickup
+  quartz: { window: 300,  relaxFrom: 180, max: 300,  strict: 1, relaxed: 2 },   // about 3 min on a good pickup
   pps:    { window: 120,  relaxFrom: 120, max: 300,  strict: 0.5, relaxed: 2 },
   clock:  { window: 3600, relaxFrom: 3600, max: 5400, strict: 1.5, relaxed: 3 },
 };

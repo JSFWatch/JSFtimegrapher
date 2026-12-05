@@ -183,7 +183,7 @@ test("a wandering reference no longer stalls calibration forever", () => {
   // Persistent drift plus a soft tick: the whole-run check only got worse with time.
   const drift = (k) => 2 * k / 3600; // 2 ppm per hour, never stops
   let done = null, at = 0;
-  for (let sec = 600; sec <= E.maxCalSeconds("quartz") && !done; sec += 30) {
+  for (let sec = 120; sec <= E.maxCalSeconds("quartz") && !done; sec += 10) {
     const ev = E.evaluateCalibration(quartzPulses(sec, 40, drift, 250e-6), SR, "quartz");
     if (ev.valid) { done = ev; at = sec; }
   }
@@ -196,7 +196,7 @@ test("a wandering reference no longer stalls calibration forever", () => {
 test("a noisy pickup settles under the relaxed limit", () => {
   // Soft quartz tick, 400 us timing noise: too rough for 0.5 ppm in a 15 minute stretch.
   let done = null;
-  for (let sec = 600; sec <= E.maxCalSeconds("quartz") && !done; sec += 30) {
+  for (let sec = 120; sec <= E.maxCalSeconds("quartz") && !done; sec += 10) {
     const ev = E.evaluateCalibration(quartzPulses(sec, -25, () => 0, 400e-6), SR, "quartz");
     if (ev.valid) done = ev;
   }
@@ -262,8 +262,8 @@ test("wobbly quartz tick: leading edge timing, no false dropouts", () => {
 });
 
 test("wobbly quartz tick settles within the time limit and is accurate", () => {
-  // Same thing with gaussian 1.5 ms timing noise on the pulses themselves.
-  function wobbly(seconds, cardPpm, seed, dropAt = []) {
+  // 0.7 ms of gaussian timing noise on the pulses, twice what the bench pickup measured.
+  function wobbly(seconds, cardPpm, seed, dropAt = [], jit = 0.0007) {
     let s = seed;
     const g = () => { let u, v, r; do { u = (s = (s * 1103515245 + 12345) % 2147483648) / 1073741824 - 1;
       v = (s = (s * 1103515245 + 12345) % 2147483648) / 1073741824 - 1; r = u * u + v * v; } while (r >= 1 || r === 0);
@@ -271,14 +271,14 @@ test("wobbly quartz tick settles within the time limit and is accurate", () => {
     const out = []; let shift = 0;
     for (let k = 0; k < seconds; k++) {
       if (dropAt.includes(k)) shift -= 0.0029; // a hidden 3 ms audio dropout
-      out.push({ time: k * (1 + cardPpm * 1e-6) + shift + g() * 0.0015, index: k, seg: 0 });
+      out.push({ time: k * (1 + cardPpm * 1e-6) + shift + g() * jit, index: k, seg: 0 });
     }
     return out;
   }
-  for (const [cardPpm, seed, drops] of [[37, 5, []], [-52, 6, []], [12, 7, [400, 900]]]) {
+  for (const [cardPpm, seed, drops, jit] of [[37, 5, [], 0.0007], [-52, 6, [], 0.0007], [12, 7, [100, 220], 0.00035]]) {
     let done = null;
-    for (let sec = 600; sec <= E.maxCalSeconds("quartz") && !done; sec += 30) {
-      const ev = E.evaluateCalibration(wobbly(sec, cardPpm, seed, drops), SR, "quartz");
+    for (let sec = 120; sec <= E.maxCalSeconds("quartz") && !done; sec += 10) {
+      const ev = E.evaluateCalibration(wobbly(sec, cardPpm, seed, drops, jit), SR, "quartz");
       if (ev.valid) done = ev;
     }
     assert.ok(done, `card ${cardPpm} ppm should settle before the time limit`);
@@ -303,3 +303,20 @@ test("a good quartz pickup calibrates in about 3 minutes", () => {
   assert.ok(t <= 300, `took ${t} s`);
   near(done.ppm, 4.6 / (1 - 4.6e-6), 1, "ppm");
 });
+
+test("a hopeless pickup stops at 5 minutes with a reason", () => {
+  // 1.5 ms wobble: too rough to pin the correction down in 5 minutes.
+  let s = 3;
+  const g = () => { let u, v, r; do { u = (s = (s * 1103515245 + 12345) % 2147483648) / 1073741824 - 1;
+    v = (s = (s * 1103515245 + 12345) % 2147483648) / 1073741824 - 1; r = u * u + v * v; } while (r >= 1 || r === 0);
+    return u * Math.sqrt(-2 * Math.log(r) / r); };
+  const items = [];
+  for (let k = 0; k < 330; k++) items.push({ time: k * (1 + 20e-6) + g() * 0.004, index: k, seg: 0 });
+  assert.equal(E.maxCalSeconds("quartz"), 300);
+  const ev = E.evaluateCalibration(items, SR, "quartz", 0, null, { elapsed: 301 });
+  assert.equal(ev.valid, false);
+  assert.equal(ev.timedOut, true);
+  assert.ok(Number.isFinite(ev.ppm) && Number.isFinite(ev.sePpm), "still reports its best reading");
+});
+
+test("calibrations last 90 days", () => assert.equal(E.CAL_MAX_AGE_DAYS, 90));

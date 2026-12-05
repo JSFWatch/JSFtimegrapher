@@ -23,11 +23,11 @@ A sound card's clock is rarely exact. Every 1 ppm of clock error adds 0.0864 s/d
 
 | Method | What you need | Run time |
 | --- | --- | --- |
-| Quartz watch | Any quartz watch on the pickup (enter its known s/d offset if you have it) | 2 min minimum, finishes once the correction is known to 0.5 ppm (about 3 to 5 min on a good pickup) |
+| Quartz watch | Any quartz watch on the pickup (enter its known s/d offset if you have it) | 2 min minimum, finishes once the correction is known to 0.5 ppm (about 3 min on a good pickup), stops at 5 min |
 | GPS 1 PPS | A GPS module's 1 PPS output into input channel 2 | About 60 s |
 | Device clock (web app) | Nothing. Uses the phone or computer's network-synced clock | 30 min minimum, screen on. Less certain than quartz or GPS |
 
-Calibrations are stored per audio device and sample rate. Changing either forces a new one, and you'll be prompted after 30 days. A manual ppm override exists for advanced use, and every result that uses it is flagged.
+Calibrations are stored per audio device and sample rate. Changing either forces a new one, and you'll be prompted after 90 days. A manual ppm override exists for advanced use, and every result that uses it is flagged.
 
 ## Quick start
 
