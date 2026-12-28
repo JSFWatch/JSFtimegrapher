@@ -181,3 +181,9 @@ legend { font-size: .875rem; font-weight: 600; margin-bottom: .5rem; }
 .embedded .wizard { max-width: 760px; }
 .embedded .workbench { grid-template-columns: 1fr 280px; }
 .embedded #view { height: clamp(380px, 32vw, 520px); }
+
+/* A watch waiting on a reading, set by a JSF check-in page */
+.job { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 16px; margin-bottom: 16px; border: 1px solid var(--rule); }
+.job[hidden] { display: none; }
+.job strong { display: block; }
+.job .fine { flex: 1 1 100%; margin: 0; }

@@ -489,6 +489,9 @@ function clearReadouts() {
   $("#r-meta").textContent = "Listening. Place the watch on the mic or pickup.";
   $("#q-meter").style.width = "0%";
   $("#q-text").textContent = "--";
+  state.lastReading = null;
+  if (job) job.sent = false;
+  updateHandoff();
 }
 
 function settings() {
@@ -524,6 +527,7 @@ function onReading() {
     $("#r-meta").textContent = `${tr.bph.toLocaleString()} A/h detected. Collecting beats.`;
   }
   draw();
+  updateHandoff();
 }
 
 $("#bph").addEventListener("change", () => {
@@ -558,6 +562,78 @@ $("#btn-input").addEventListener("click", async () => {
   await listDevices(state.dev.id);
   openWizard();
   wiz.forced = false;
+});
+
+// ------------------------------------------------------------ hand a reading over
+// Copy reading works for anyone. Send reading only shows when a JSF check-in page opened this one and said
+// which watch is on the pickup. Nothing is sent until the button is pressed, and only to that page.
+const SETTLE_S = 20;
+const JOB_ORIGIN = /^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/;
+let job = null;
+
+function settled() {
+  const tr = state.tracker, r = state.lastReading;
+  if (!tr || !r || !tr.beats.length || !Number.isFinite(r.amplitude)) return false;
+  return tr.beats[tr.beats.length - 1].time - tr.beats[0].time >= SETTLE_S;
+}
+
+function currentReading() {
+  const r = state.lastReading;
+  return {
+    rate: Math.round(r.rate * 10) / 10, amp: Math.round(r.amplitude), be: Math.round(r.beatErrorMs * 10) / 10,
+    lift: settings().lift, bph: r.bph, flag: state.cal?.method === "manual",
+  };
+}
+
+function updateHandoff() {
+  const ready = settled();
+  $("#btn-copy").disabled = !ready;
+  $("#btn-send").disabled = !ready || !!state.dev?.demo;
+  $("#job").hidden = !job;
+  if (!job) return;
+  $("#job-sku").textContent = job.sku;
+  $("#job-name").textContent = job.name;
+  if (!job.sent) $("#job-note").textContent = state.dev?.demo ? "The demo can't be sent." : ready ? "Dial up. Ready to send." : `Dial up. Send unlocks after ${SETTLE_S} seconds of steady beats.`;
+}
+
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (!JOB_ORIGIN.test(e.origin) || !d || d.type !== "jsf-job" || !/^JSF-W-\d+$/.test(d.sku)) return;
+  if (!job || job.sku !== d.sku) {
+    // A different watch: start clean so the last one's numbers can't go to it.
+    if (job) $("#btn-reset").click();
+    job = { sku: d.sku, name: String(d.name || "").slice(0, 80), sent: false };
+  }
+  job.to = e.source; job.origin = e.origin;
+  updateHandoff();
+});
+
+$("#btn-send").addEventListener("click", () => {
+  if (!job || !settled() || state.dev?.demo) return;
+  job.to.postMessage({ type: "jsf-reading", sku: job.sku, ...currentReading() }, job.origin);
+  job.sent = true;
+  $("#job-note").textContent = `Sent to ${job.sku}. Go back to the check-in page to save it.`;
+});
+
+function readingText(r) {
+  return `JSF reading: rate ${r.rate < 0 ? "-" : "+"}${Math.abs(r.rate).toFixed(1)} s/d, amplitude ${r.amp} deg, ` +
+    `beat error ${r.be.toFixed(1)} ms, lift angle ${r.lift}, ${r.bph} bph${r.flag ? ", manual correction" : ""}`;
+}
+
+$("#btn-copy").addEventListener("click", async () => {
+  if (!settled()) return;
+  const text = readingText(currentReading());
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch {
+    // Embedded pages often can't use the clipboard API, so fall back to a selected text box.
+    const box = document.createElement("textarea");
+    box.value = text; box.style.position = "fixed"; box.style.opacity = "0";
+    document.body.append(box); box.select();
+    try { ok = document.execCommand("copy"); } catch { ok = false; }
+    box.remove();
+  }
+  $("#btn-copy").textContent = ok ? "Copied" : "Couldn't copy";
+  setTimeout(() => { $("#btn-copy").textContent = "Copy reading"; }, 2000);
 });
 
 // ------------------------------------------------------------ display views

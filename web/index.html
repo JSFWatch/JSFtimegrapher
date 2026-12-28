@@ -111,6 +111,11 @@
 
     <!-- Measure -->
     <section class="screen" id="screen-measure" hidden>
+      <div class="job" id="job" hidden>
+        <div><strong id="job-sku"></strong><span id="job-name"></span></div>
+        <button class="primary" id="btn-send" disabled>Send reading</button>
+        <p class="fine" id="job-note" role="status"></p>
+      </div>
       <div class="readouts" role="group" aria-label="Live readings">
         <div class="readout"><span class="label">Rate</span><span class="value" id="r-rate">--</span><span class="unit">s/d</span></div>
         <div class="readout"><span class="label">Amplitude</span><span class="value" id="r-amp">--</span><span class="unit">deg</span></div>
@@ -150,6 +155,7 @@
           <select id="speed"><option value="15">15 s</option><option value="30" selected>30 s</option><option value="120">2 min</option></select></div>
           
           <div class="stack">
+            <button class="secondary" id="btn-copy" disabled>Copy reading</button>
             <button class="secondary" id="btn-reset">Reset readings</button>
             <button class="secondary" id="btn-recal">Recalibrate</button>
             <button class="secondary" id="btn-input">Change input</button>

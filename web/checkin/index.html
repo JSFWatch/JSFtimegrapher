@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#102F5E">
+  <title>JSF Check In</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png" type="image/png">
+  <style>
+    html, body { margin: 0; height: 100%; background: #F5F6F8; font: 600 19px/1.45 Montserrat, Helvetica, Arial, sans-serif; color: #0E1B34; }
+    body { display: flex; flex-direction: column; }
+    iframe { flex: 1; width: 100%; border: 0; }
+    #msg { padding: 28vh 24px 0; text-align: center; }
+    #add { display: flex; gap: 10px; align-items: center; justify-content: space-between; background: #D6B266; padding: 10px 16px; font-size: 16px; }
+    #add button { background: #102F5E; color: #fff; border: 0; border-radius: 8px; padding: 13px 18px; font: inherit; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="add" hidden><span>Put this on the home screen</span><button id="install">Install</button></div>
+  <div id="msg">This phone isn't set up.</div>
+  <script src="shell.js"></script>
+</body>
+</html>
